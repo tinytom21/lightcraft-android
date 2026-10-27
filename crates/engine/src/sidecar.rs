@@ -465,6 +465,11 @@ impl Session {
         let orig = file_path(p).ok_or_else(|| EngineError::Other(format!("{} is not a file on disk", p.file_name)))?;
         let path = sidecar_path(orig, owners.naming(p, self.xmp.naming));
         let err = |e: std::io::Error| EngineError::Other(format!("{}: {e}", path.display()));
+        // a cloud photo's original is not here, and nor is its folder until the first sidecar goes in it
+        // (a local photo's folder is never recreated: it may be an unplugged drive)
+        if let Some(dir) = path.parent().filter(|_| self.media.availability.remote_of(orig).is_some()) {
+            std::fs::create_dir_all(dir).map_err(err)?;
+        }
         let (data, merged, backup) = sidecar_contents(&path, sidecar_packet(p, &self.catalog), &(self.clock)()).map_err(err)?;
         write_atomic(&path, data.as_bytes()).map_err(err)?;
         Ok(SidecarSaved { path, merged, backup })

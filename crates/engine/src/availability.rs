@@ -7,6 +7,9 @@
 //! there"; the render worker finds out if it isn't), known answers are rechecked after
 //! [`RECHECK`]. Everywhere else (CLI, MCP, tests) the default is synchronous: every question is a
 //! fresh check, as before.
+//!
+//! Files under a [`RemoteRoot`] (a cloud library's local mirror, whose originals stay on the
+//! remote) are never probed: they are known to be offline, and never counted as missing.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -25,8 +28,31 @@ fn fs_exists(path: &str) -> bool {
     cfg!(target_arch = "wasm32") || std::path::Path::new(path).exists()
 }
 
+/// A folder that mirrors a cloud library: the paths of its photos are where their originals
+/// would be on this device, but the originals are on the remote and are not downloaded.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteRoot {
+    /// Absolute folder.
+    pub root: String,
+    /// Folder of the published thumbnails (`<content hash>.jpg`), shown for photos with neither
+    /// their original nor a smart preview.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thumbs: Option<String>,
+}
+
+impl RemoteRoot {
+    /// The published thumbnail of a photo with content hash `hash`, if the folder is known and the
+    /// hash is a plain name.
+    pub fn thumb_of(&self, hash: &str) -> Option<std::path::PathBuf> {
+        let plain = !hash.is_empty() && hash.bytes().all(|b| b.is_ascii_alphanumeric());
+        self.thumbs.as_ref().filter(|_| plain).map(|d| std::path::Path::new(d).join(format!("{hash}.jpg")))
+    }
+}
+
 #[derive(Default)]
 struct State {
+    remotes: Vec<RemoteRoot>,
     /// path → (exists, when checked)
     known: HashMap<String, (bool, std::time::Instant)>,
     queue: VecDeque<String>,
@@ -87,9 +113,33 @@ impl Availability {
         self.background.is_some()
     }
 
+    /// The cloud library folders (see [`RemoteRoot`]).
+    pub fn remotes(&self) -> Vec<RemoteRoot> {
+        lock(&self.state).remotes.clone()
+    }
+
+    pub fn set_remotes(&self, remotes: Vec<RemoteRoot>) {
+        let mut st = lock(&self.state);
+        if st.remotes != remotes {
+            st.remotes = remotes;
+            st.generation += 1;
+        }
+    }
+
+    /// The cloud library folder `path` is under, if any.
+    pub fn remote_of(&self, path: &str) -> Option<RemoteRoot> {
+        let st = lock(&self.state);
+        let p = std::path::Path::new(path);
+        st.remotes.iter().filter(|r| p.starts_with(&r.root)).max_by_key(|r| r.root.len()).cloned()
+    }
+
     /// Does `path` exist? Synchronous mode: checked now. Background mode: the cached answer
-    /// (`None` while unknown); unknown or stale answers are queued for the worker.
+    /// (`None` while unknown); unknown or stale answers are queued for the worker. A file of a
+    /// cloud library is never there.
     pub fn exists(&self, path: &str) -> Option<bool> {
+        if self.remote_of(path).is_some() {
+            return Some(false);
+        }
         let Some(wake) = &self.background else {
             return Some((self.probe)(path));
         };

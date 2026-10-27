@@ -613,6 +613,12 @@ impl MediaCache {
         // used here (no file-system call on the UI thread in the app); an original not known to
         // be offline is tried first and its smart preview is the render worker's fallback.
         #[cfg(not(target_arch = "wasm32"))]
+        if let Source::File { path } = &p.source
+            && self.availability.remote_of(path).is_some()
+        {
+            return self.remote_ref(p, path, max_edge);
+        }
+        #[cfg(not(target_arch = "wasm32"))]
         if let (Source::File { path }, Some(dir)) = (&p.source, &self.smart_dir) {
             let sp = dir.join(crate::smart::file_name(p));
             // (a proxy cut short fails to load, like the offline original; the worker's fallback
@@ -633,6 +639,30 @@ impl MediaCache {
             return r;
         }
         self.origin_ref(&p.source, max_edge)
+    }
+
+    /// How to load cloud photo `p` (its original is on the remote): its smart preview, which the
+    /// render worker finds if the cached answers don't know it yet; without one, a "not downloaded" error.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn remote_ref(&self, p: &Photo, path: &str, max_edge: usize) -> SourceRef {
+        let sp = self.smart_dir.as_ref().map(|d| d.join(crate::smart::file_name(p)));
+        let there = |f: &std::path::Path| self.availability.exists(&f.to_string_lossy()) == Some(true);
+        if let Some(sp) = &sp {
+            if there(sp) {
+                return SourceRef::Smart { path: sp.clone() };
+            }
+            if let Some(sharded) = crate::smart::sharded(sp).filter(|f| there(f)) {
+                return SourceRef::Smart { path: sharded };
+            }
+        }
+        let loader: FileLoader = Arc::new(|path, _| Err(format!("not downloaded: {path} is on the remote; open it online to download its smart preview")));
+        SourceRef::File { path: path.to_string(), max_edge, loader: Some(loader), fallback: sp, denoise: None }
+    }
+
+    /// The published thumbnail of cloud photo `p` (its file may not be there yet).
+    pub fn published_thumbnail(&self, p: &Photo) -> Option<std::path::PathBuf> {
+        let Source::File { path } = &p.source else { return None };
+        self.availability.remote_of(path)?.thumb_of(p.content_hash.as_deref()?)
     }
 
     /// How to load `origin` at most `max_edge` pixels long, ignoring decoded sources in memory (a
@@ -681,6 +711,9 @@ pub struct RenderJob {
     pub stages: Option<Arc<StageCache>>,
     /// Keep a full-quality result here as the photo's view preview ([`crate::Session::loupe_job`]).
     pub view_cache: Option<(Arc<PreviewCache>, Hash128)>,
+    /// A cloud photo's published thumbnail (JPEG, already developed with the edits the remote has):
+    /// shown as is, scaled, when neither the original nor a smart preview can be read.
+    pub published: Option<std::path::PathBuf>,
 }
 
 pub struct RenderResult {
@@ -787,17 +820,43 @@ impl RenderJob {
                     quick: None,
                 }
             }
-            Err(e) => RenderResult {
-                request_id: self.request_id,
-                source_key: self.source_key,
-                photo: self.photo,
-                level: self.level,
-                key: self.key,
-                rendered: Err(e),
-                loaded: None,
-                quick: None,
-            },
+            Err(e) => {
+                // (neither original nor smart preview: the remote's thumbnail, if it was downloaded; not cached, so
+                // that the render with the photo's own edits replaces it once a smart preview is there)
+                let rendered = match self.published.as_deref().and_then(|f| published_thumbnail(f, self.request.max_w.max(self.request.max_h))) {
+                    Some(image) => {
+                        let histogram = Histogram::of_srgb8(&image);
+                        Ok(Rendered { image, histogram, deep: None })
+                    }
+                    None => Err(e),
+                };
+                RenderResult {
+                    request_id: self.request_id,
+                    source_key: self.source_key,
+                    photo: self.photo,
+                    level: self.level,
+                    key: self.key,
+                    rendered,
+                    loaded: None,
+                    quick: None,
+                }
+            }
         }
+    }
+}
+
+/// The published thumbnail at `file` as display pixels no larger than `edge` pixels long.
+fn published_thumbnail(file: &std::path::Path, edge: usize) -> Option<Rgba8> {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let bytes = std::fs::read(file).ok()?;
+        let t = lightcraft_codecs::decode_thumbnail(&bytes, u32::try_from(edge.max(1)).unwrap_or(u32::MAX)).ok()?;
+        Some(t.image)
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = (file, edge);
+        None
     }
 }
 
@@ -979,6 +1038,7 @@ impl crate::Session {
             cache,
             stages: None,
             view_cache: None,
+            published: thumb_bucket.and_then(|_| self.media.published_thumbnail(&p)),
         })
     }
 
@@ -1034,6 +1094,7 @@ impl crate::Session {
             cache: Some((self.media.rendered.clone(), ck)),
             stages: None,
             view_cache: None,
+            published: None,
         })
     }
 
@@ -1079,6 +1140,7 @@ impl crate::Session {
             cache: Some((self.media.rendered.clone(), ck)),
             stages: None,
             view_cache: None,
+            published: None,
         })
     }
 
