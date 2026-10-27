@@ -915,3 +915,34 @@ fn files_sharing_a_stem_get_their_own_sidecars() {
     let _ = std::fs::remove_dir_all(&src);
     let _ = std::fs::remove_dir_all(&lib);
 }
+
+/// `onlyChanged` (the Android folder library's sync): a sidecar that says what the catalog has is
+/// no undo step, and what a changed one says is not written back by auto-write.
+#[test]
+fn read_only_changed_skips_unchanged_and_does_not_write_back() {
+    let src = temp_dir("only-changed");
+    write_png(&src.join("a.png"), 1);
+    let mut s = Session::new().with_fs();
+    s.execute("library.xmpPreferences", &json!({"autoWrite": true})).unwrap();
+    s.execute("library.import", &json!({"paths": [src.to_string_lossy()]})).unwrap();
+    let id = only(&s);
+    s.execute("library.select", &json!({"ids": [id.0]})).unwrap();
+    s.execute("photo.rate", &json!({"rating": 3})).unwrap();
+    let undo = s.undo.len();
+    let r = s.execute("photo.readMetadataFromFile", &json!({"onlyChanged": true})).unwrap();
+    assert_eq!((r["read"].as_array().unwrap().len(), r["unchanged"].as_array().unwrap().len()), (0, 1), "{r}");
+    assert_eq!(s.undo.len(), undo, "nothing changed: no undo step");
+    let foreign = r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+  <rdf:Description rdf:about="" xmlns:xmp="http://ns.adobe.com/xap/1.0/" xmp:Rating="5"/>
+</rdf:RDF></x:xmpmeta>"#;
+    std::fs::write(src.join("a.xmp"), foreign).unwrap();
+    let r = s.execute("photo.readMetadataFromFile", &json!({"onlyChanged": true})).unwrap();
+    assert_eq!(r["read"].as_array().unwrap().len(), 1, "{r}");
+    assert_eq!(s.catalog.photo(id).unwrap().rating, 5);
+    assert_eq!(s.undo.len(), undo + 1);
+    assert_eq!(std::fs::read_to_string(src.join("a.xmp")).unwrap(), foreign, "not written back");
+    // without the flag the read is written back, as before
+    s.execute("photo.readMetadataFromFile", &json!({})).unwrap();
+    assert_ne!(std::fs::read_to_string(src.join("a.xmp")).unwrap(), foreign);
+    let _ = std::fs::remove_dir_all(&src);
+}

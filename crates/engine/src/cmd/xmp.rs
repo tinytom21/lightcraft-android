@@ -31,13 +31,39 @@ fn save(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({"written": written, "merged": merged, "backups": backups, "failed": failed}))
 }
 
+/// Whether applying `op` (from [`Session::read_sidecar_op`]) would change its photo.
+fn changes_photo(s: &Session, op: &Op) -> bool {
+    let differs = |id: &lightcraft_catalog::PhotoId, f: &dyn Fn(&lightcraft_catalog::Photo) -> bool| s.catalog.photo(*id).is_some_and(|p| f(p));
+    match op {
+        Op::Batch { ops } => ops.iter().any(|o| changes_photo(s, o)),
+        Op::SetRating { id, rating } => differs(id, &|p| p.rating != *rating),
+        Op::SetFlag { id, flag } => differs(id, &|p| p.flag != *flag),
+        Op::SetLabel { id, label } => differs(id, &|p| p.label != *label),
+        Op::SetMeta { id, meta } => differs(id, &|p| p.meta != **meta),
+        Op::SetCaptured { id, captured } => differs(id, &|p| p.captured != *captured),
+        Op::SetDevelop { id, settings, .. } => differs(id, &|p| *p.develop != **settings),
+        // the history step only comes with a changed `SetDevelop`
+        _ => false,
+    }
+}
+
 fn read(s: &mut Session, p: &Value) -> Result<Value> {
+    // `onlyChanged` is for a caller that re-reads sidecars on a schedule (the Android app's folder
+    // library): photos whose sidecar says what the catalog already has are left alone (no undo
+    // step, no log records), and the changes read are not written back, so a sidecar another app
+    // or a sync tool just touched isn't rewritten (and touched again) by auto-write.
+    let only_changed = p.get("onlyChanged").and_then(Value::as_bool).unwrap_or(false);
     let mut ops = Vec::new();
     let mut read = Vec::new();
+    let mut unchanged = Vec::new();
     let mut failed = Vec::new();
     for id in s.targets(p) {
         match s.read_sidecar_op(id) {
             Ok(Some((op, from))) => {
+                if only_changed && !changes_photo(s, &op) {
+                    unchanged.push(json!({"id": id.0, "from": from.display().to_string()}));
+                    continue;
+                }
                 ops.push(op);
                 read.push(json!({"id": id.0, "from": from.display().to_string()}));
             }
@@ -46,7 +72,11 @@ fn read(s: &mut Session, p: &Value) -> Result<Value> {
         }
     }
     if !ops.is_empty() {
+        s.skip_auto_write = only_changed;
         s.commit("Read Metadata from File", Op::Batch { ops })?;
+    }
+    if only_changed {
+        return Ok(json!({"read": read, "unchanged": unchanged, "failed": failed}));
     }
     Ok(json!({"read": read, "failed": failed}))
 }
@@ -84,7 +114,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Read Metadata from File",
             ["Photo"],
             None,
-            "{ids?} — reads each photo's XMP sidecar (or a raw/DNG's embedded XMP): metadata and develop settings, one undo step → {read, failed}",
+            "{ids?, onlyChanged?: bool (skip photos the sidecar doesn't change, and don't write the changes back)} — reads each photo's XMP sidecar (or a raw/DNG's embedded XMP): metadata and develop settings, one undo step → {read, failed} (+ unchanged with onlyChanged)",
             has_selection,
             read
         ),
