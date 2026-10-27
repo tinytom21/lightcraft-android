@@ -3868,8 +3868,10 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     companion object {
-        /** Long edge the grid asks for (the engine caches thumbnails at 128, 256, 384 and 512 px). */
+        /** The app's log tag. */
         const val TAG = "Lightcraft"
+
+        /** Long edge the grid asks for (the engine caches thumbnails at 128, 256, 384 and 512 px). */
         const val THUMB_EDGE = 384
 
         /** The grid's photo sizes, against the middle one, as the reference's pinch steps (0.15, 0.22, 0.30, 0.45, 0.90 of its scale). */
