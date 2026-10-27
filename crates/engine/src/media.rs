@@ -287,8 +287,10 @@ impl SourceRef {
                 // An offline original renders from its smart preview (no decoder facts: header ones).
                 return match (r, fallback) {
                     #[cfg(not(target_arch = "wasm32"))]
-                    (Err(e), Some(sp)) if denoise.as_ref().is_none_or(|(spec, _)| spec.make.is_none()) && crate::smart::is_valid(sp) => {
-                        crate::smart::load(sp).map_err(|e2| format!("{e}; smart preview: {e2}"))
+                    (Err(e), Some(sp)) if denoise.as_ref().is_none_or(|(spec, _)| spec.make.is_none()) => {
+                        // (the proxy may be in the flat or the two-level layout)
+                        let sp = crate::smart::resolve(sp);
+                        if crate::smart::is_valid(&sp) { crate::smart::load(&sp).map_err(|e2| format!("{e}; smart preview: {e2}")) } else { Err(e) }
                     }
                     (r, _) => r,
                 };
@@ -615,8 +617,14 @@ impl MediaCache {
             let sp = dir.join(crate::smart::file_name(p));
             // (a proxy cut short fails to load, like the offline original; the worker's fallback
             // in `SourceRef::load` only uses a proxy that passes `smart::is_valid`)
-            if self.availability.is_offline(path) && self.availability.exists(&sp.to_string_lossy()) == Some(true) {
-                return SourceRef::Smart { path: sp };
+            if self.availability.is_offline(path) {
+                let there = |f: &std::path::Path| self.availability.exists(&f.to_string_lossy()) == Some(true);
+                if there(&sp) {
+                    return SourceRef::Smart { path: sp };
+                }
+                if let Some(sharded) = crate::smart::sharded(&sp).filter(|f| there(f)) {
+                    return SourceRef::Smart { path: sharded };
+                }
             }
             let mut r = self.origin_ref(&p.source, max_edge);
             if let SourceRef::File { fallback, .. } = &mut r {

@@ -150,12 +150,13 @@ fn smart_run(
             break;
         }
         if discard {
-            if std::fs::remove_file(&path).is_ok() {
+            if crate::smart::remove(&path) {
                 n.removed += 1;
             }
         } else {
             // a complete proxy is kept; a missing or damaged one (cut short by a crash or a full
-            // drive) is (re)built
+            // drive) is (re)built. (One in the two-level layout counts, and is kept where it is.)
+            let path = crate::smart::resolve(&path);
             let damaged = path.exists();
             if damaged && crate::smart::is_valid(&path) {
                 n.built += 1;
@@ -305,7 +306,7 @@ fn smart_location(s: &mut Session, p: &Value) -> Result<Value> {
 /// Whether photo `id` has a smart preview.
 pub fn has_smart_preview(s: &Session, id: lightcraft_catalog::PhotoId) -> bool {
     match (&s.media.smart_dir, s.catalog.photo(id)) {
-        (Some(dir), Some(p)) => crate::smart::is_valid(&dir.join(crate::smart::file_name(p))),
+        (Some(dir), Some(p)) => crate::smart::is_valid(&crate::smart::resolve(&dir.join(crate::smart::file_name(p)))),
         _ => false,
     }
 }

@@ -21,6 +21,52 @@ pub fn file_name(p: &Photo) -> String {
     format!("{:032x}.lcsp", h.0)
 }
 
+/// Where desktop LightCraft keeps the proxy this module would name `flat` (a file directly in the
+/// smart previews folder): in a folder of its first two hex digits, `<dir>/<2 hex>/<name>`.
+pub fn sharded(flat: &Path) -> Option<PathBuf> {
+    let name = flat.file_name()?;
+    let shard = name.to_str()?.get(..2).filter(|s| s.bytes().all(|b| b.is_ascii_hexdigit()))?;
+    Some(flat.parent()?.join(shard).join(name))
+}
+
+/// The file that holds the proxy named `flat`, in either layout: a complete one (flat first), else
+/// `flat` (where it is written). Reads the file system, so not for the UI thread.
+pub fn resolve(flat: &Path) -> PathBuf {
+    if is_valid(flat) {
+        return flat.to_path_buf();
+    }
+    sharded(flat).filter(|s| is_valid(s)).unwrap_or_else(|| flat.to_path_buf())
+}
+
+/// Whether a proxy named `flat` is there in either layout (complete or not).
+pub fn exists(flat: &Path) -> bool {
+    flat.exists() || sharded(flat).is_some_and(|s| s.exists())
+}
+
+/// Delete the proxy named `flat` from both layouts → whether one was there.
+pub fn remove(flat: &Path) -> bool {
+    let a = std::fs::remove_file(flat).is_ok();
+    let b = sharded(flat).is_some_and(|s| std::fs::remove_file(s).is_ok());
+    a || b
+}
+
+/// Every proxy file in `dir`: those directly in it and those in its two-hex-digit folders.
+fn files(dir: &Path) -> Vec<PathBuf> {
+    let Ok(rd) = std::fs::read_dir(dir) else { return Vec::new() };
+    let is_proxy = |p: &Path| p.extension().is_some_and(|x| x == "lcsp");
+    let mut out = Vec::new();
+    for e in rd.flatten() {
+        let p = e.path();
+        let shard = p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.len() == 2 && n.bytes().all(|b| b.is_ascii_hexdigit()));
+        if shard && p.is_dir() {
+            out.extend(std::fs::read_dir(&p).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| is_proxy(p)));
+        } else if is_proxy(&p) {
+            out.push(p);
+        }
+    }
+    out
+}
+
 /// The most header [`is_valid`] reads (the JSON line before the JPEG).
 const HEADER_MAX: u64 = 4096;
 
@@ -102,10 +148,7 @@ pub fn check_writable(dir: &Path) -> Result<(), String> {
 
 /// The number of smart previews in `dir` and their total size in bytes.
 pub fn stats(dir: &Path) -> (usize, u64) {
-    let Ok(rd) = std::fs::read_dir(dir) else { return (0, 0) };
-    rd.flatten()
-        .filter(|e| e.path().extension().is_some_and(|x| x == "lcsp"))
-        .fold((0, 0), |(n, b), e| (n + 1, b + e.metadata().map_or(0, |m| m.len())))
+    files(dir).iter().fold((0, 0), |(n, b), p| (n + 1, b + p.metadata().map_or(0, |m| m.len())))
 }
 
 /// What to do with the smart previews in the old folder when the location changes.
@@ -136,13 +179,11 @@ pub fn migrate(from: &Path, to: &Path, what: Existing) -> (usize, Vec<String>) {
     if what == Existing::Leave {
         return (done, failed);
     }
-    let Ok(rd) = std::fs::read_dir(from) else { return (done, failed) };
-    for e in rd.flatten().filter(|e| e.path().extension().is_some_and(|x| x == "lcsp")) {
-        let src = e.path();
+    for src in files(from) {
         let r = match what {
             Existing::Discard => std::fs::remove_file(&src),
             _ => {
-                let dst = to.join(e.file_name());
+                let dst = to.join(src.file_name().unwrap_or_default());
                 if is_valid(&dst) {
                     // named by content: the complete copy already there is the same preview
                     std::fs::remove_file(&src)
