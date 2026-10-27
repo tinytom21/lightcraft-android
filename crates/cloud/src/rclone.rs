@@ -44,13 +44,25 @@ static LIB: OnceLock<Lib> = OnceLock::new();
 static LOAD: Mutex<()> = Mutex::new(());
 
 /// Load `librclone.so` (from `path`, else by name: Android finds it among the app's libraries) once.
-fn lib(path: Option<&Path>) -> Result<&'static Lib> {
+/// `work_dir` becomes the Go runtime's `TMPDIR` (and `HOME` when it has none, as on Android): set before the
+/// library is loaded, because the Go runtime reads the environment once, when it starts.
+fn lib(path: Option<&Path>, work_dir: Option<&Path>) -> Result<&'static Lib> {
     if let Some(l) = LIB.get() {
         return Ok(l);
     }
     let _guard = LOAD.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(l) = LIB.get() {
         return Ok(l);
+    }
+    if let Some(dir) = work_dir {
+        let _ = std::fs::create_dir_all(dir);
+        // (nothing else in this process reads the environment concurrently while the library is first loaded)
+        unsafe {
+            std::env::set_var("TMPDIR", dir);
+            if std::env::var_os("HOME").is_none_or(|h| h.is_empty()) {
+                std::env::set_var("HOME", dir);
+            }
+        }
     }
     let name: PathBuf = path.map(Path::to_path_buf).unwrap_or_else(|| PathBuf::from("librclone.so"));
     let loaded = unsafe {
@@ -102,9 +114,10 @@ pub struct RcloneRemote {
 
 impl RcloneRemote {
     /// Load librclone (from `librclone`, else the system's search path) and use the rclone config at
-    /// `config` for the remote named in `fs`.
-    pub fn open(librclone: Option<&Path>, config: &Path, fs: &str) -> Result<Self> {
-        let lib = lib(librclone)?;
+    /// `config` for the remote named in `fs`. `work_dir`: a folder rclone may use for temporary files (only
+    /// honoured by the first call in the process; see [`lib`]).
+    pub fn open(librclone: Option<&Path>, config: &Path, fs: &str, work_dir: Option<&Path>) -> Result<Self> {
+        let lib = lib(librclone, work_dir)?;
         let config = std::path::absolute(config).map_err(|e| Error::io(config.display(), e))?;
         if !config.is_file() {
             return Err(Error::Invalid(format!("rclone config {} not found", config.display())));
@@ -115,7 +128,7 @@ impl RcloneRemote {
 
     /// Whether `librclone` (or the system's) can be loaded, without needing a config.
     pub fn available(librclone: Option<&Path>) -> bool {
-        lib(librclone).is_ok()
+        lib(librclone, None).is_ok()
     }
 
     fn local(path: &Path) -> Result<(String, String)> {

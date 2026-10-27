@@ -33,7 +33,7 @@ fn main() {
         *t = Instant::now();
     };
     let mut t2 = t;
-    let remote = RcloneRemote::open(Some(&so), Path::new(conf), fs).unwrap();
+    let remote = RcloneRemote::open(Some(&so), Path::new(conf), fs, None).unwrap();
     lap("load librclone + config", &mut t2);
     let lib = CloudLibrary::open(&dir.join("cloud"), Arc::new(remote), fs, device).unwrap();
     let mut s = Session::new().with_fs();

@@ -24,7 +24,7 @@ fn rclone_remote_lists_gets_and_puts_in_a_local_folder() {
     std::fs::write(remote_dir.join("mobile/thumbs/a.jpg"), b"12345").unwrap();
     let conf = base.join("rclone.conf");
     std::fs::write(&conf, "").unwrap();
-    let r = RcloneRemote::open(Some(&so), &conf, &remote_dir.to_string_lossy()).unwrap();
+    let r = RcloneRemote::open(Some(&so), &conf, &remote_dir.to_string_lossy(), None).unwrap();
 
     let mut top: Vec<_> = r.list("mobile", false).unwrap().into_iter().map(|e| (e.path, e.is_dir, e.size)).collect();
     top.sort();
@@ -48,7 +48,7 @@ fn rclone_remote_lists_gets_and_puts_in_a_local_folder() {
     assert_eq!(r.stat("inbox/dev/abc-20261026T073320Z-none.xmp").unwrap().map(|e| e.size), Some(6));
     assert_eq!(r.stat("inbox/dev/none").unwrap(), None);
     // a missing config is reported, not loaded
-    assert!(RcloneRemote::open(Some(&so), &base.join("absent.conf"), "x:").is_err());
+    assert!(RcloneRemote::open(Some(&so), &base.join("absent.conf"), "x:", None).is_err());
     let _ = std::fs::remove_dir_all(&base);
 }
 
@@ -58,6 +58,6 @@ fn a_missing_library_is_a_clear_error() {
     if RcloneRemote::available(Some(Path::new("/nonexistent/librclone.so"))) {
         return;
     }
-    let e = RcloneRemote::open(Some(Path::new("/nonexistent/librclone.so")), Path::new("/x"), "x:").err().unwrap();
+    let e = RcloneRemote::open(Some(Path::new("/nonexistent/librclone.so")), Path::new("/x"), "x:", None).err().unwrap();
     assert!(e.to_string().contains("librclone.so not found"), "{e}");
 }
