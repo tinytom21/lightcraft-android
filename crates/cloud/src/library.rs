@@ -264,6 +264,16 @@ impl CloudLibrary {
         v
     }
 
+    /// Engine ids of every photo of the library, and of those whose smart preview is on the phone.
+    pub fn photo_ids(&self) -> (Vec<u64>, Vec<u64>) {
+        let g = lock(&self.inner);
+        let mut all: Vec<u64> = g.state.photos.values().map(|p| p.engine_id).collect();
+        let mut with: Vec<u64> = g.state.photos.iter().filter(|(id, _)| g.state.previews.contains_key(*id)).map(|(_, p)| p.engine_id).collect();
+        all.sort_unstable();
+        with.sort_unstable();
+        (all, with)
+    }
+
     pub fn status(&self) -> Status {
         let g = lock(&self.inner);
         let hidden = g.items.iter().filter(|i| i.alternate).count();
