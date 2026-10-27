@@ -81,6 +81,16 @@ fn read(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({"read": read, "failed": failed}))
 }
 
+fn sidecar_paths(s: &mut Session, p: &Value) -> Result<Value> {
+    let ids = p.get("ids").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_u64).map(lightcraft_catalog::PhotoId).collect::<Vec<_>>());
+    let paths: Vec<Value> = s
+        .sidecar_paths(ids.as_deref())
+        .into_iter()
+        .map(|(id, path, exists)| json!({"id": id.0, "path": path.display().to_string(), "exists": exists}))
+        .collect();
+    Ok(json!({"paths": paths}))
+}
+
 fn prefs(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some(a) = p.get("autoWrite").and_then(Value::as_bool) {
         s.xmp.auto_write = a;
@@ -115,8 +125,17 @@ pub fn specs() -> Vec<CommandSpec> {
             ["Photo"],
             None,
             "{ids?, onlyChanged?: bool (skip photos the sidecar doesn't change, and don't write the changes back)} — reads each photo's XMP sidecar (or a raw/DNG's embedded XMP): metadata and develop settings, one undo step → {read, failed} (+ unchanged with onlyChanged)",
-            has_selection,
+            always,
             read
+        ),
+        cmd!(
+            query "photo.sidecarPaths",
+            "Sidecar Paths",
+            [],
+            None,
+            "{ids?: photo ids (default: every photo that is not a virtual copy)} → {paths: [{id, path, exists}]} — where each photo's XMP sidecar is (or would be written): the path the library's naming picks, in which a stem sidecar that a raw+JPEG partner owns becomes `<file>.xmp`. `exists` is whether that or the other naming's file is there now",
+            always,
+            sidecar_paths
         ),
         cmd!(
             "library.xmpPreferences",

@@ -487,6 +487,25 @@ impl Session {
             .collect()
     }
 
+    /// Where each photo's sidecar goes ([`sidecar_path`] by the naming [`Session::sidecar_naming`]
+    /// picks) and whether one is there (`ids` None = every photo that is not a virtual copy).
+    pub fn sidecar_paths(&self, ids: Option<&[PhotoId]>) -> Vec<(PhotoId, PathBuf, bool)> {
+        let owners = StemOwners::of(&self.catalog);
+        let photos: Vec<&Photo> = match ids {
+            Some(ids) => ids.iter().filter_map(|id| self.catalog.photo(*id)).map(|p| &**p).collect(),
+            None => self.catalog.photos().map(|p| &**p).collect(),
+        };
+        photos
+            .into_iter()
+            .filter(|p| p.copy_of.is_none())
+            .filter_map(|p| {
+                let orig = file_path(p)?;
+                let naming = owners.naming(p, self.xmp.naming);
+                Some((p.id, sidecar_path(orig, naming), find_sidecar(orig, naming).is_some()))
+            })
+            .collect()
+    }
+
     /// The op that applies a photo's sidecar (or embedded XMP) to the catalog, if there is one.
     pub fn read_sidecar_op(&self, id: PhotoId) -> Result<Option<(Op, PathBuf)>> {
         let p = self.catalog.photo(id).ok_or(lightcraft_catalog::CatalogError::NoPhoto(id))?;
