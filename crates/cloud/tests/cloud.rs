@@ -200,6 +200,8 @@ impl Engine for Real {
 struct Fake {
     calls: Vec<(String, Value)>,
     smart: PathBuf,
+    /// Engine ids whose sidecar cannot be read: a call that includes one fails as a whole.
+    unreadable: Vec<u64>,
 }
 
 impl Engine for Fake {
@@ -225,7 +227,12 @@ impl Engine for Fake {
                     .collect();
                 Ok(json!({"paths": paths}))
             }
-            "photo.readMetadataFromFile" => Ok(json!({"read": [], "unchanged": [], "failed": []})),
+            "photo.readMetadataFromFile" => {
+                if params["ids"].as_array().unwrap().iter().any(|i| self.unreadable.contains(&i.as_u64().unwrap())) {
+                    return Err("sidecar unreadable".into());
+                }
+                Ok(json!({"read": [], "unchanged": [], "failed": []}))
+            }
             "library.smartPreviewsLocation" => Ok(json!({"path": self.smart.to_string_lossy()})),
             other => Err(format!("unexpected {other}")),
         }
@@ -286,6 +293,43 @@ fn refresh_hands_the_engine_primaries_and_alternates_and_thumbs_are_fetched_once
     let r = lib.refresh(&mut eng).unwrap();
     assert_eq!(spy.gets(), vec!["mobile/manifest.json".to_string()]);
     assert!(r.thumbs.is_empty() && r.applied.is_empty() && r.failures.is_empty(), "{r:?}");
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn one_sidecar_failing_to_apply_does_not_block_the_others_and_is_retried() {
+    let base = temp_dir("badsidecar");
+    let mut pc = Pc::new(&base.join("pc"));
+    pc.add(1, "A/one.jpg", "A/one.xmp");
+    pc.add(2, "A/two.jpg", "A/two.xmp");
+    pc.set_sidecar("A/one.xmp", &xmp(1));
+    pc.set_sidecar("A/two.xmp", &xmp(1));
+    pc.publish();
+    let spy = Spy::new(&base.join("pc"));
+    let lib = open(&base.join("state"), &spy, "phone");
+    let mut eng = Fake { smart: base.join("smart"), ..Default::default() };
+    lib.refresh(&mut eng).unwrap();
+    // the PC edits both; the engine cannot read the first
+    pc.set_sidecar("A/one.xmp", &xmp(2));
+    pc.set_sidecar("A/two.xmp", &xmp(3));
+    pc.publish();
+    eng.unreadable = vec![1];
+    eng.calls.clear();
+    let r = lib.refresh(&mut eng).expect("a bad sidecar is not a failed refresh");
+    assert_eq!(r.applied, vec![2], "{r:?}");
+    assert_eq!(r.failures.len(), 1, "{r:?}");
+    assert!(r.failures[0].contains("photo 1"), "{r:?}");
+    let st = lib.state();
+    assert_eq!(st.photos[&hex(1)].manifest.as_deref(), Some(sha16(&xmp(1)).as_str()), "not recorded: retried");
+    assert_eq!(st.photos[&hex(2)].manifest.as_deref(), Some(sha16(&xmp(3)).as_str()));
+    assert!(lib.status().last_error.is_none());
+    // the engine can read it now: the next refresh takes it, once
+    eng.unreadable.clear();
+    let r = lib.refresh(&mut eng).unwrap();
+    assert_eq!((r.applied.clone(), r.failures.len()), (vec![1], 0), "{r:?}");
+    assert_eq!(lib.state().photos[&hex(1)].manifest.as_deref(), Some(sha16(&xmp(2)).as_str()));
+    let r = lib.refresh(&mut eng).unwrap();
+    assert!(r.applied.is_empty() && r.failures.is_empty(), "{r:?}");
     let _ = std::fs::remove_dir_all(&base);
 }
 

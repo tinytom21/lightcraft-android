@@ -274,6 +274,13 @@ impl CloudLibrary {
         (all, with)
     }
 
+    /// The version of what the phone shows of each photo (engine id, `<thumbnail>/<sidecar>` versions
+    /// as recorded): changes whenever the thumbnail or the applied sidecar does.
+    pub fn content_versions(&self) -> Vec<(u64, String)> {
+        let g = lock(&self.inner);
+        g.state.photos.values().map(|p| (p.engine_id, format!("{}/{}", p.thumb.as_deref().unwrap_or("-"), p.manifest.as_deref().unwrap_or("-")))).collect()
+    }
+
     pub fn status(&self) -> Status {
         let g = lock(&self.inner);
         let hidden = g.items.iter().filter(|i| i.alternate).count();
@@ -384,7 +391,7 @@ impl CloudLibrary {
         // 3. thumbnails
         self.refresh_thumbs(&items, &mut summary, &engine_of);
         // 4. sidecars
-        self.refresh_sidecars(engine, &items, &mut summary, &engine_of)?;
+        self.refresh_sidecars(engine, &items, &mut summary, &engine_of);
         let pending = self.scan_pending(engine).map(|p| p.len()).unwrap_or(0);
         lock(&self.inner).pending_hint = pending;
         Ok(summary)
@@ -477,7 +484,9 @@ impl CloudLibrary {
         ps.and_then(|p| p.synced.as_deref()) != Some(hash) && version != Some(&hash[..16])
     }
 
-    fn refresh_sidecars(&self, engine: &mut dyn Engine, items: &[Item], summary: &mut RefreshSummary, engine_of: &dyn Fn(&str) -> Option<u64>) -> Result<()> {
+    /// Never fails as a whole: what goes wrong is listed in `summary.failures`, and a photo whose sidecar
+    /// was not applied keeps its old `manifest` version, so the next refresh tries it again.
+    fn refresh_sidecars(&self, engine: &mut dyn Engine, items: &[Item], summary: &mut RefreshSummary, engine_of: &dyn Fn(&str) -> Option<u64>) {
         // files whose published sidecar changed since we last looked
         let changed: Vec<&Item> = {
             let g = lock(&self.inner);
@@ -493,7 +502,13 @@ impl CloudLibrary {
             }
         }
         let engine_ids: Vec<u64> = changed.iter().filter_map(|it| engine_of(&it.id)).collect();
-        let paths = self.sidecar_paths(engine, &engine_ids)?;
+        let paths = match self.sidecar_paths(engine, &engine_ids) {
+            Ok(p) => p,
+            Err(e) => {
+                summary.failures.push(format!("sidecar paths: {e}"));
+                return;
+            }
+        };
         enum Todo<'a> {
             Download(&'a Item, PathBuf),
             Equal(&'a Item, String),
@@ -517,6 +532,15 @@ impl CloudLibrary {
         });
         let mut done: Vec<(&Item, String)> = todo.iter().filter_map(|t| if let Todo::Equal(i, h) = t { Some((*i, h.clone())) } else { None }).collect();
         let mut fresh = Vec::new();
+        // (a sidecar downloaded earlier whose read failed is on disk but not what was last synced: still news)
+        {
+            let g = lock(&self.inner);
+            for (it, h) in &done {
+                if g.state.photos.get(&it.id).and_then(|p| p.synced.as_deref()).is_some_and(|s| s != h) {
+                    fresh.push(it.id.clone());
+                }
+            }
+        }
         for ((it, path), r) in downloads.iter().zip(results) {
             match r {
                 Ok(()) => match std::fs::read(path) {
@@ -530,24 +554,44 @@ impl CloudLibrary {
             }
         }
         if done.is_empty() {
-            return Ok(());
+            return;
         }
+        // all at once; when the engine refuses the batch, one by one, so one bad sidecar blocks no other
         let read_ids: Vec<u64> = done.iter().filter_map(|(it, _)| engine_of(&it.id)).collect();
-        let r = engine.call("photo.readMetadataFromFile", json!({"ids": read_ids, "onlyChanged": true})).map_err(engine_err)?;
-        for f in r.get("failed").and_then(Value::as_array).into_iter().flatten() {
-            summary.failures.push(format!("sidecar of photo {}: {}", f["id"], f["error"].as_str().unwrap_or("unreadable")));
+        let mut failed: HashSet<u64> = HashSet::new();
+        let mut read = |ids: &[u64], failed: &mut HashSet<u64>, summary: &mut RefreshSummary| -> std::result::Result<(), String> {
+            let r = engine.call("photo.readMetadataFromFile", json!({"ids": ids, "onlyChanged": true}))?;
+            for f in r.get("failed").and_then(Value::as_array).into_iter().flatten() {
+                summary.failures.push(format!("sidecar of photo {}: {}", f["id"], f["error"].as_str().unwrap_or("unreadable")));
+                failed.extend(f["id"].as_u64());
+            }
+            Ok(())
+        };
+        if read(&read_ids, &mut failed, summary).is_err() {
+            for id in &read_ids {
+                if let Err(e) = read(&[*id], &mut failed, summary) {
+                    summary.failures.push(format!("sidecar of photo {id}: {e}"));
+                    failed.insert(*id);
+                }
+            }
         }
         let mut g = lock(&self.inner);
         for (it, hash) in &done {
+            let eid = engine_of(&it.id);
+            if eid.is_some_and(|e| failed.contains(&e)) {
+                continue;
+            }
             let ps = g.state.photos.entry(it.id.clone()).or_default();
             ps.manifest = it.version.clone();
             ps.base = it.version.clone();
             ps.synced = Some(hash.clone());
             if fresh.contains(&it.id) {
-                summary.applied.extend(engine_of(&it.id));
+                summary.applied.extend(eid);
             }
         }
-        self.save(&g)
+        if let Err(e) = self.save(&g) {
+            summary.failures.push(e.to_string());
+        }
     }
 
     // ---------------------------------------------------------------------------------------
