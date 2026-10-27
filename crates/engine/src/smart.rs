@@ -167,24 +167,36 @@ pub fn migrate(from: &Path, to: &Path, what: Existing) -> (usize, Vec<String>) {
 /// A cheap check that the smart preview at `path` is complete: our header, then a JPEG from its
 /// start marker to its end marker. A file cut short by a crash, a full drive or an unplugged one
 /// fails it (and is then rebuilt by Build Smart Previews, not counted as there).
+///
+/// Desktop LightCraft appends `tail` extra bytes after the JPEG (a `tail` field in the header,
+/// absent = 0): the end marker is then that far before the end of the file.
 pub fn is_valid(path: &Path) -> bool {
     use std::io::{Read, Seek, SeekFrom};
     let Ok(mut f) = std::fs::File::open(path) else { return false };
+    let Ok(len) = f.metadata().map(|m| m.len()) else { return false };
     let mut head = Vec::with_capacity(1024);
     if (&mut f).take(HEADER_MAX).read_to_end(&mut head).is_err() {
         return false;
     }
     let Some(rest) = head.strip_prefix(MAGIC) else { return false };
     let Some(nl) = rest.iter().position(|b| *b == b'\n') else { return false };
-    let size_ok = rest
-        .get(..nl)
-        .and_then(|h| serde_json::from_slice::<serde_json::Value>(h).ok())
-        .is_some_and(|h| h["w"].as_u64().is_some_and(|w| w > 0) && h["h"].as_u64().is_some_and(|h| h > 0));
+    let Some(h) = rest.get(..nl).and_then(|h| serde_json::from_slice::<serde_json::Value>(h).ok()) else { return false };
+    let size_ok = h["w"].as_u64().is_some_and(|w| w > 0) && h["h"].as_u64().is_some_and(|h| h > 0);
     if !size_ok || rest.get(nl + 1..nl + 3) != Some(&[0xFF, 0xD8][..]) {
         return false;
     }
-    let mut end = [0u8; 2];
-    f.seek(SeekFrom::End(-2)).is_ok() && f.read_exact(&mut end).is_ok() && end == [0xFF, 0xD9]
+    // (a `tail` that is not a number can't be trusted: the file is not ours to judge)
+    let tail = match h.get("tail") {
+        None | Some(serde_json::Value::Null) => 0,
+        Some(t) => match t.as_u64() {
+            Some(t) => t,
+            None => return false,
+        },
+    };
+    let jpeg_start = (MAGIC.len() + nl + 1) as u64;
+    let Some(end) = len.checked_sub(tail).filter(|end| *end >= jpeg_start + 4) else { return false };
+    let mut marker = [0u8; 2];
+    f.seek(SeekFrom::Start(end - 2)).is_ok() && f.read_exact(&mut marker).is_ok() && marker == [0xFF, 0xD9]
 }
 
 /// Load the proxy at `path`.
@@ -252,6 +264,52 @@ mod tests {
         // moving onto a damaged copy replaces it instead of deleting the good one
         assert_eq!(migrate(&a, &b, Existing::Move).0, 1);
         assert_eq!(std::fs::read(b.join("1.lcsp")).unwrap(), good);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// `good` with its header's `fields` set (and the JPEG and anything after it as they were).
+    pub(crate) fn with_header(good: &[u8], fields: &[(&str, serde_json::Value)]) -> Vec<u8> {
+        let nl = MAGIC.len() + good[MAGIC.len()..].iter().position(|b| *b == b'\n').unwrap();
+        let mut head: serde_json::Value = serde_json::from_slice(&good[MAGIC.len()..nl]).unwrap();
+        for (k, v) in fields {
+            head[*k] = v.clone();
+        }
+        let mut out = MAGIC.to_vec();
+        out.extend_from_slice(head.to_string().as_bytes());
+        out.extend_from_slice(&good[nl..]);
+        out
+    }
+
+    /// `good` as desktop LightCraft writes it: more header fields, and `tail` extra bytes after the JPEG.
+    pub(crate) fn desktop_like(good: &[u8], tail: &[u8]) -> Vec<u8> {
+        let mut out = with_header(good, &[("enc", 3.into()), ("look_version", 5.into()), ("tail", tail.len().into())]);
+        out.extend_from_slice(tail);
+        out
+    }
+
+    #[test]
+    fn desktop_proxies_with_a_tail_are_valid_unless_cut_short() {
+        let base = temp("tail");
+        let img = lightcraft_scenes::demo_library()[0].render(64, 40);
+        let good = encode(&img, None).unwrap();
+        let tail: Vec<u8> = (0..300u32).map(|i| (i * 7 % 251) as u8).collect();
+        let desktop = desktop_like(&good, &tail);
+        let f = base.join("d.lcsp");
+        std::fs::write(&f, &desktop).unwrap();
+        assert!(is_valid(&f));
+        assert!(decode(&desktop).is_ok(), "the decoder reads past the tail");
+        for cut in [desktop.len() - 1, desktop.len() - tail.len(), desktop.len() - tail.len() - 1, desktop.len() / 2, 10] {
+            std::fs::write(&f, &desktop[..cut]).unwrap();
+            assert!(!is_valid(&f), "cut at {cut}");
+        }
+        // bytes after the JPEG that the header does not account for are not a complete file
+        std::fs::write(&f, with_header(&good, &[]).iter().chain(&tail).copied().collect::<Vec<u8>>()).unwrap();
+        assert!(!is_valid(&f));
+        // a tail longer than the file, or not a number
+        for t in [serde_json::json!(1u64 << 40), serde_json::json!("many")] {
+            std::fs::write(&f, with_header(&desktop, &[("tail", t)])).unwrap();
+            assert!(!is_valid(&f));
+        }
         let _ = std::fs::remove_dir_all(&base);
     }
 
