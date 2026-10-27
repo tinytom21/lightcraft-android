@@ -2112,6 +2112,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "lightcraft-cloud-client"
+version = "0.4.0"
+dependencies = [
+ "libloading",
+ "lightcraft-engine",
+ "lightcraft-meta",
+ "lightcraft-scenes",
+ "log",
+ "serde",
+ "serde_json",
+ "sha2",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "lightcraft-codecs"
 version = "0.4.0"
 dependencies = [
