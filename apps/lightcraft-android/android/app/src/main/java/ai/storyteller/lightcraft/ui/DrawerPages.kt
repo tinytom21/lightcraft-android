@@ -456,6 +456,8 @@ private fun ColumnScope.CloudConnected(vm: AppViewModel, st: CloudStatus) {
         PageFact("Last refresh", relativeTime(st.lastRefresh) ?: "Never")
     }
     st.lastError?.let { PageNote("Last error: $it", pageError) }
+    // (an automatic refresh that failed said nothing at the time)
+    vm.cloudAutoError?.takeIf { it != st.lastError }?.let { PageNote("Last refresh failed: $it", pageError) }
     if (!st.connected) PageNote("The cloud library couldn't be reached when LightCraft started. Refresh now tries again; Disconnect lets you set it up again.", pageError)
     PageGroup {
         PageHeading("Preview cache size")

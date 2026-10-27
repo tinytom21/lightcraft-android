@@ -493,6 +493,9 @@ pub struct CloudPhotos {
     pub ids: Vec<u64>,
     /// Those whose smart preview is downloaded (the others show their published thumbnail until opened).
     pub previews: Vec<u64>,
+    /// By photo id: what the phone shows of the photo (thumbnail and applied sidecar versions). Changes
+    /// whenever either does, refresh events seen or not.
+    pub versions: std::collections::HashMap<u64, String>,
 }
 
 /// The connection settings of the cloud library, kept in the library folder (`cloud.json`).
@@ -1296,7 +1299,7 @@ impl MobileSession {
     /// Which photos are the cloud's and which of them have a preview on the phone; cheap (no network).
     /// Empty when nothing is connected.
     pub fn cloud_photos(&self) -> CloudPhotos {
-        self.cloud_library().map(|l| l.photo_ids()).map(|(ids, previews)| CloudPhotos { ids, previews }).unwrap_or_default()
+        self.cloud_library().map(|l| { let (ids, previews) = l.photo_ids(); CloudPhotos { ids, previews, versions: l.content_versions().into_iter().collect() } }).unwrap_or_default()
     }
 
     /// Photo ids of the partners of raw+JPEG pairs, as of the last refresh: leave them out of the grid.

@@ -37,6 +37,7 @@ import android.app.Application
 import android.net.Uri
 import android.os.SystemClock
 import android.os.StatFs
+import android.util.Log
 import android.util.LruCache
 import androidx.compose.runtime.Stable
 import androidx.compose.runtime.getValue
@@ -361,8 +362,15 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     var cloudPreviews by mutableStateOf<Set<ULong>>(emptySet())
         private set
 
-    /** Photos whose picture changed under the same settings (a new thumbnail or preview): part of their thumbnail's key. */
+    /** What the phone shows of each cloud photo (thumbnail and applied sidecar versions, from the library's state): part of its thumbnail's key. */
+    private var cloudVersions by mutableStateOf<Map<ULong, String>>(emptyMap())
+
+    /** Cloud photos whose preview was downloaded since the grid last read the versions: part of their thumbnail's key. */
     private var cloudThumbVersion by mutableStateOf<Map<ULong, Int>>(emptyMap())
+
+    /** Why the last automatic refresh failed (null: it didn't); shown on the Cloud library page, not as a toast. */
+    var cloudAutoError by mutableStateOf<String?>(null)
+        private set
 
     /** The partners of raw+JPEG pairs, left out of [photos]. */
     private var cloudHidden: Set<ULong> = prefs.getStringSet("cloudHidden", emptySet()).orEmpty().mapNotNullTo(HashSet()) { it.toULongOrNull() }
@@ -670,6 +678,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             }
             cloudIds = cloudPhotos.ids.toSet()
             cloudPreviews = cloudPhotos.previews.toSet()
+            cloudVersions = cloudPhotos.versions
             val p = if (cloudHidden.isEmpty()) all else all.filter { it.id !in cloudHidden }
             photos = p
             overview = o
@@ -690,7 +699,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         return runCatching { e.command { photo(id) } }.getOrNull()
     }
 
-    fun thumbnailKey(p: PhotoInfo) = "${p.id}:${p.settingsHash}" + (cloudThumbVersion[p.id]?.let { ":c$it" } ?: "")
+    fun thumbnailKey(p: PhotoInfo) = "${p.id}:${p.settingsHash}" + (cloudVersions[p.id]?.let { ":v$it" } ?: "") + (cloudThumbVersion[p.id]?.let { ":c$it" } ?: "")
 
     suspend fun thumbnail(photo: PhotoInfo): ImageBitmap? {
         val e = engine ?: return null
@@ -1284,7 +1293,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    /** Back in the app: send the edits and fetch what changed, at most once a minute. */
+    /** Back in the app: send the edits and fetch what changed, at most once every 15 seconds. */
     fun cloudSyncOnResume() = cloudSync(manual = false)
 
     /** Refresh now (Preferences): send, fetch and tell what came of it. */
@@ -1306,11 +1315,19 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             }
             val pushed = runCatching { withContext(Dispatchers.IO) { e.session.cloudPush() } }
             val refreshed = runCatching { withContext(Dispatchers.IO) { e.session.cloudRefresh() } }
-            refreshed.onSuccess { cloudRefreshed(it, manual) }
-            if (manual) {
-                val failure = refreshed.exceptionOrNull() ?: pushed.exceptionOrNull()
-                if (failure != null) say("Couldn't sync: ${failure.message}")
+            try {
+                refreshed.onSuccess { cloudRefreshed(it, manual) }
+            } finally {
+                // whatever the refresh did before it stopped (thumbnails, sidecars) is in the library's state: the grid reads it
+                refreshPhotos()
             }
+            val failure = refreshed.exceptionOrNull() ?: pushed.exceptionOrNull()
+            if (manual) {
+                if (failure != null) say("Couldn't sync: ${failure.message}")
+            } else if (failure != null) {
+                Log.w(TAG, "cloud sync failed: ${failure.message}", failure)
+            }
+            cloudAutoError = if (!manual) refreshed.exceptionOrNull()?.let { it.message ?: it.toString() } else null
             cloudBusy = null
             refreshCloudStatus()
         }
@@ -1318,13 +1335,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     /** A refresh's changes into the grid (and the open photo). */
     private suspend fun cloudRefreshed(r: ai.storyteller.lightcraft.core.CloudRefresh, manual: Boolean) {
-        val redrawn = r.thumbs + r.applied
-        if (redrawn.isNotEmpty()) {
-            // their pictures changed with the settings unchanged: new thumbnail keys
-            cloudThumbVersion = cloudThumbVersion + redrawn.associateWith { (cloudThumbVersion[it] ?: 0) + 1 }
-        }
-        val hiddenChanged = r.hidden.toSet() != cloudHidden
-        if (r.added + r.updated + r.removed > 0u || redrawn.isNotEmpty() || hiddenChanged) refreshPhotos()
+        // (the grid is read by the caller, success or not: its thumbnail keys come from the library's versions)
         // the open photo's edits came from the PC: show them
         if (editor?.photoId in r.applied) edit(after = ::refreshToolState) {}
         if (manual) {
@@ -1335,7 +1346,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 r.applied.size.takeIf { it > 0 }?.let { "$it edit${if (it == 1) "" else "s"} from the PC" },
             )
             val blocked = if (r.blocked.isEmpty()) "" else ". ${r.blocked.size} PC change${if (r.blocked.size == 1) "" else "s"} wait for your edits to be sent"
-            val failed = if (r.failures.isEmpty()) "" else ". ${r.failures.size} failed: ${r.failures.first()}"
+            val failed = if (r.failures.isEmpty()) "" else ". ${r.failures.size} couldn't be updated: ${r.failures.first()}"
             say((if (parts.isEmpty()) "Up to date" else parts.joinToString(", ")) + blocked + failed)
         }
     }
@@ -3858,6 +3869,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     companion object {
         /** Long edge the grid asks for (the engine caches thumbnails at 128, 256, 384 and 512 px). */
+        const val TAG = "Lightcraft"
         const val THUMB_EDGE = 384
 
         /** The grid's photo sizes, against the middle one, as the reference's pinch steps (0.15, 0.22, 0.30, 0.45, 0.90 of its scale). */
@@ -3867,7 +3879,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         const val DELETE_BATCH = 500
 
         /** The most often the app syncs with the cloud on its own (ms). */
-        const val CLOUD_SYNC_EVERY = 60_000L
+        const val CLOUD_SYNC_EVERY = 15_000L
 
         /** How long after leaving a photo its edits are sent (ms). */
         const val CLOUD_PUSH_DELAY = 5_000L
